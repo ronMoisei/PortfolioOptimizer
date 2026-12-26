@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
@@ -9,30 +9,18 @@ import pandas as pd
 
 @dataclass
 class Stock:
-    """
-    Rappresenta un titolo azionario con:
-    - ticker
-    - settore (se disponibile)
-    - rating_score (None se il rating non è disponibile)
-    - rating_date (data dell'ultimo rating, se disponibile)
-    - prices: serie dei prezzi 'close'
-    - returns: rendimenti log
-    """
-    ticker: str
-    sector: Optional[str]
-    rating_score: Optional[float]
-    rating_date: Optional[pd.Timestamp] = None
+    """Represents a financial asset with price/return history and credit metadata."""
 
+    ticker: str
+    sector: Optional[str] = None
+    rating_score: Optional[float] = None
+    rating_date: Optional[pd.Timestamp] = None
+    financial_ratios: Dict[str, float] = field(default_factory=dict)
     prices: Optional[pd.Series] = None
     returns: Optional[pd.Series] = None
 
     def set_prices(self, prices: pd.Series) -> None:
-        """
-        Imposta la serie dei prezzi (close) e calcola i rendimenti log.
-        """
-        prices = prices.sort_index().astype(float)
-        self.prices = prices
-
-        # log-return: log(p_t / p_{t-1}) = log(p_t) - log(p_{t-1})
-        log_prices = prices.apply(np.log)          # Series
-        self.returns = log_prices.diff()
+        """Assign close price series and compute daily log-returns."""
+        ordered = prices.sort_index().astype(float)
+        self.prices = ordered
+        self.returns = np.log(ordered / ordered.shift(1))

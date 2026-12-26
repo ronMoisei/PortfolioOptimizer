@@ -1,209 +1,132 @@
 from __future__ import annotations
 
+from typing import Any, Dict, Optional, Tuple
+
+import networkx as nx
 import numpy as np
 import pandas as pd
-import networkx as nx
 
 
 class GraphBuilder:
-    """
-    Funzioni per:
-    - costruire matrici di distanza da una matrice di correlazione,
-    - applicare filtri (soglia, k-NN),
-    - costruire il grafo NetworkX e la matrice di adiacenza.
-    """
+    """Constructs correlation distance matrices, k-NN filtered networks, and graph metrics."""
 
     @staticmethod
-    def build_distance_matrix(rho: pd.DataFrame, signed: bool = False) -> pd.DataFrame:
-        """
-        Costruisce una matrice delle distanze a partire da una matrice di correlazione rho.
-
-        - se signed=False: d_ij = 1 - |rho_ij|
-        - se signed=True:  d_ij = (1 - rho_ij) / 2
-
-        La diagonale viene posta a 0.
-        """
+    def build_distance_matrix(
+        rho: pd.DataFrame,
+        signed: bool = False,
+        hrp: bool = False,
+    ) -> pd.DataFrame:
+        """Convert correlation matrix rho into a zero-diagonal distance matrix."""
         if rho is None or rho.empty:
-            raise ValueError("rho è vuota.")
+            raise ValueError("rho is empty.")
 
-        if signed:
-            d_values = (1.0 - rho.values) / 2.0
+        if hrp:
+            d_values = np.sqrt(np.clip(0.5 * (1.0 - rho.to_numpy()), 0.0, 1.0))
+        elif signed:
+            d_values = (1.0 - rho.to_numpy()) / 2.0
         else:
-            d_values = 1.0 - np.abs(rho.values)
+            d_values = 1.0 - np.abs(rho.to_numpy())
 
-        d = pd.DataFrame(d_values, index=rho.index, columns=rho.columns)
-        np.fill_diagonal(d.values, 0.0)
-        return d
-
-    @staticmethod
-    def threshold_filter(rho: pd.DataFrame, tau: float) -> pd.DataFrame:
-        """
-        (Utility opzionale, usata solo in esperimenti)
-
-        Applica un filtro a soglia alla matrice di correlazione:
-        - mantiene i valori con |rho_ij| >= tau
-        - pone a 0 gli altri
-        """
-        if rho is None or rho.empty:
-            raise ValueError("rho è vuota.")
-        if not (0.0 <= tau <= 1.0):
-            raise ValueError("tau deve essere in [0,1].")
-
-        rho_f = rho.copy()
-        mask = rho_f.abs() < tau
-        rho_f[mask] = 0.0
-        np.fill_diagonal(rho_f.values, 0.0)
-        return rho_f
+        d_values = np.array(d_values, dtype=float, copy=True)
+        np.fill_diagonal(d_values, 0.0)
+        return pd.DataFrame(d_values, index=rho.index, columns=rho.columns)
 
     @staticmethod
     def knn_filter(
         distance: pd.DataFrame,
         k: int,
-        symmetric: bool = True
+        symmetric: bool = True,
     ) -> pd.DataFrame:
-        """
-        Applica un filtro k-NN sulla matrice delle distanze.
-
-        Restituisce una matrice D_knn dove:
-        - per ciascuna riga i, solo le k distanze più piccole restano finite,
-        - tutte le altre voci sono +inf.
-        - se symmetric=True, si rende la matrice simmetrica.
-        """
+        """Keep only the k smallest off-diagonal distances per row using vectorized selection."""
         if distance is None or distance.empty:
-            raise ValueError("distance è vuota.")
+            raise ValueError("distance is empty.")
         if k <= 0:
-            raise ValueError("k deve essere > 0.")
+            raise ValueError("k must be > 0.")
 
         n = distance.shape[0]
         if k >= n:
-            d_knn = distance.copy()
-            np.fill_diagonal(d_knn.values, 0.0)
-            return d_knn
+            d_vals = distance.to_numpy(dtype=float, copy=True)
+            np.fill_diagonal(d_vals, 0.0)
+            return pd.DataFrame(d_vals, index=distance.index, columns=distance.columns)
 
-        inf = np.inf
-        d_knn = pd.DataFrame(
-            inf,
-            index=distance.index,
-            columns=distance.columns
-        )
+        vals = distance.values.astype(float).copy()
+        np.fill_diagonal(vals, np.inf)
 
-        for i, row_label in enumerate(distance.index):
-            row = distance.loc[row_label].copy()
-            row_no_diag = row.drop(labels=row_label)
-            k_smallest = row_no_diag.nsmallest(k)
-
-            for col_label, val in k_smallest.items():
-                d_knn.at[row_label, col_label] = val
+        out = np.full((n, n), np.inf, dtype=float)
+        # argpartition gives the k smallest indices per row in O(n)
+        idx = np.argpartition(vals, kth=k - 1, axis=1)[:, :k]
+        rows = np.arange(n)[:, None]
+        out[rows, idx] = vals[rows, idx]
 
         if symmetric:
-            vals = d_knn.values
-            for i in range(n):
-                for j in range(i + 1, n):
-                    vij = vals[i, j]
-                    vji = vals[j, i]
-                    v = min(vij, vji)
-                    vals[i, j] = v
-                    vals[j, i] = v
+            out = np.minimum(out, out.T)
 
-            d_knn = pd.DataFrame(vals, index=distance.index, columns=distance.columns)
-
-        np.fill_diagonal(d_knn.values, 0.0)
-        return d_knn
-
+        np.fill_diagonal(out, 0.0)
+        return pd.DataFrame(out, index=distance.index, columns=distance.columns)
 
     @staticmethod
     def build_filtered_graph(
         rho: pd.DataFrame,
-        tau: float | None = None,
-        k: int | None = None,
+        tau: Optional[float] = None,
+        k: Optional[int] = None,
         signed: bool = False,
-    ) -> tuple[nx.Graph, pd.DataFrame, pd.DataFrame]:
-        """
-        A partire da una matrice di correlazione rho:
-        - costruisce la matrice delle distanze (eventualmente signed),
-        - applica filtro a soglia (tau) e k-NN (k),
-        - costruisce la matrice di adiacenza adj (|rho_ij| dove esiste arco, 0 altrimenti),
-        - costruisce il grafo NetworkX con:
-              weight = |rho_ij|, corr = rho_ij.
-
-        Restituisce: (G, adj, dist_knn).
-        """
+    ) -> Tuple[nx.Graph, pd.DataFrame, pd.DataFrame]:
+        """Build threshold/k-NN filtered NetworkX correlation graph and adjacency matrix."""
         if rho is None or rho.empty:
-            raise ValueError("rho è vuota.")
+            raise ValueError("rho is empty.")
 
-        # 1) matrice distanze base
         dist = GraphBuilder.build_distance_matrix(rho, signed=signed)
+        abs_rho_vals = np.abs(rho.to_numpy(dtype=float))
+        np.fill_diagonal(abs_rho_vals, 0.0)
 
-        # 2) modulo della correlazione, con diagonale a 0
-        abs_rho = rho.abs().copy()
-        np.fill_diagonal(abs_rho.values, 0.0)
-
-        # 3) filtro a soglia sulla distanza (dove |rho| < tau → distanza = +inf)
         if tau is not None:
             if not (0.0 <= tau <= 1.0):
-                raise ValueError("tau deve essere in [0,1].")
-            mask_below = abs_rho.values < tau
-            dist.values[mask_below] = np.inf
+                raise ValueError("tau must be in [0, 1].")
+            dist_vals = dist.to_numpy(dtype=float, copy=True)
+            dist_vals[abs_rho_vals < tau] = np.inf
+            dist = pd.DataFrame(dist_vals, index=dist.index, columns=dist.columns)
 
-        # 4) filtro k-NN (se richiesto)
-        if k is not None:
-            dist_knn = GraphBuilder.knn_filter(dist, k=k, symmetric=True)
-        else:
-            dist_knn = dist
+        dist_knn = GraphBuilder.knn_filter(dist, k=k, symmetric=True) if k is not None else dist
 
-        # 5) matrice di adiacenza: |rho_ij| se dist_ij finita, 0 altrove
-        adj = abs_rho.copy()
-        mask_no_edge = ~np.isfinite(dist_knn.values)
-        adj.values[mask_no_edge] = 0.0
-        np.fill_diagonal(adj.values, 0.0)
+        adj_vals = abs_rho_vals.copy()
+        adj_vals[~np.isfinite(dist_knn.to_numpy())] = 0.0
+        np.fill_diagonal(adj_vals, 0.0)
+        adj = pd.DataFrame(adj_vals, index=rho.index, columns=rho.columns)
 
-        # 6) costruzione grafo NetworkX
         G = nx.Graph()
-        for t in adj.index:
-            G.add_node(t)
+        G.add_nodes_from(adj.index)
 
         cols = list(adj.columns)
-        for i, ti in enumerate(adj.index):
-            row_vals = adj.iloc[i].values
-            for j in range(i + 1, len(cols)):
-                w = row_vals[j]
-                if w <= 0.0:
-                    continue
-                tj = cols[j]
-                corr_val = rho.loc[ti, tj]
-                G.add_edge(ti, tj, weight=w, corr=corr_val)
+        adj_vals = adj.values
+        rho_vals = rho.values
+        n = len(cols)
+        for i in range(n):
+            for j in range(i + 1, n):
+                w = float(adj_vals[i, j])
+                if w > 0.0:
+                    G.add_edge(cols[i], cols[j], weight=w, corr=float(rho_vals[i, j]))
 
         return G, adj, dist_knn
 
+    @staticmethod
+    def analyze_graph(G: nx.Graph) -> Dict[str, Any]:
+        """Compute summary network statistics, communities, and top central nodes."""
+        if G is None or G.number_of_nodes() == 0:
+            return {"n_nodes": 0, "n_edges": 0, "n_components": 0, "n_communities": 0, "top_central": []}
 
-if __name__ == "__main__":
-    # Mini test indipendente con una matrice fittizia
-    import traceback
-
-    data = {
-        "A": [1.0, 0.5, -0.2],
-        "B": [0.5, 1.0, 0.3],
-        "C": [-0.2, 0.3, 1.0],
-    }
-    rho_test = pd.DataFrame(data, index=["A", "B", "C"])
-
-    print("=== TEST GRAPH_BUILDER (OOP) ===")
-    try:
-        G, adj, dist_knn = GraphBuilder.build_filtered_graph(
-            rho_test,
-            tau=0.25,
-            k=1,
-            signed=False,
+        components = sorted(nx.connected_components(G), key=len, reverse=True)
+        communities = (
+            list(nx.community.greedy_modularity_communities(G, weight="weight"))
+            if G.number_of_edges() > 0
+            else components
         )
-        print("Adj:\n", adj)
-        print("Distanza (k-NN):\n", dist_knn)
-        print("Nodi grafo:", G.nodes())
-        print("Archi grafo (con attributi):")
-        for u, v, attr in G.edges(data=True):
-            print(f"{u}-{v}: {attr}")
+        centrality = nx.degree_centrality(G)
+        top_central = sorted(centrality.items(), key=lambda x: x[1], reverse=True)[:5]
 
-    except Exception:
-        print("TEST GRAPH_BUILDER FALLITO:")
-        traceback.print_exc()
-    else:
-        print("TEST GRAPH_BUILDER OK.")
+        return {
+            "n_nodes": G.number_of_nodes(),
+            "n_edges": G.number_of_edges(),
+            "n_components": len(components),
+            "n_communities": len(communities),
+            "top_central": top_central,
+        }

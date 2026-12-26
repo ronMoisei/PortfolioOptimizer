@@ -1,30 +1,20 @@
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Literal, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from sklearn.covariance import LedoitWolf
 
 
 class RiskEstimator:
-    """
-    Classe che raggruppa tutte le funzioni
-    relative al pre-processing dei rendimenti e alla stima delle
-    matrici di rischio (rho, Sigma) e dei rendimenti attesi (mu).
-    """
-
-    # ---------- PRE-PROCESSING RENDIMENTI ----------
+    """Return preprocessing, winsorization, and Ledoit-Wolf / shrinkage covariance estimation."""
 
     @staticmethod
     def compute_returns(prices_df: pd.DataFrame) -> pd.DataFrame:
-        """
-        Calcola i rendimenti log a partire da un DataFrame di prezzi (date x ticker).
-
-        r_{i,t} = log(p_{i,t} / p_{i,t-1})
-        """
+        """Compute daily log-returns r_{i,t} = log(p_{i,t} / p_{i,t-1})."""
         prices = prices_df.sort_index().astype(float)
-        returns = np.log(prices / prices.shift(1))
-        return returns
+        return np.log(prices / prices.shift(1))
 
     @staticmethod
     def winsorize(
@@ -32,87 +22,68 @@ class RiskEstimator:
         lower: float = 0.01,
         upper: float = 0.99,
     ) -> pd.DataFrame:
-        """
-        Applica una winsorization per colonne tra i quantili 'lower' e 'upper'.
-
-        Esempio tipico: lower=0.01, upper=0.99.
-        """
+        """Clip column-wise returns to [lower, upper] quantiles."""
         if not (0.0 <= lower < upper <= 1.0):
-            raise ValueError(
-                "lower e upper devono essere quantili in [0, 1] con lower < upper"
-            )
+            raise ValueError("lower and upper must be quantiles in [0, 1] with lower < upper.")
+        qs = returns_df.quantile([lower, upper], axis=0)
+        return returns_df.clip(lower=qs.loc[lower], upper=qs.loc[upper], axis=1)
 
-        wins = returns_df.copy()
-        # quantili per colonna
-        qs = wins.quantile([lower, upper], axis=0)
-        lower_q = qs.loc[lower]
-        upper_q = qs.loc[upper]
-
-        wins = wins.clip(lower=lower_q, upper=upper_q, axis=1)
-        return wins
-
-    # ---------- STIMA DI BASE ----------
+    @staticmethod
+    def _cov_to_corr(cov: np.ndarray) -> np.ndarray:
+        std = np.sqrt(np.maximum(np.diag(cov), 1e-12))
+        denom = np.outer(std, std)
+        corr = np.divide(cov, denom, out=np.zeros_like(cov), where=denom > 0)
+        corr = np.clip(corr, -1.0, 1.0)
+        np.fill_diagonal(corr, 1.0)
+        return corr
 
     @staticmethod
     def estimate_corr_cov_mu(
         returns_window: pd.DataFrame,
         shrink_lambda: float = 0.1,
         min_non_na_ratio: float = 0.8,
-        shrink_target: str = "diagonal",
+        shrink_method: Literal["ledoit_wolf", "diagonal", "identity"] = "ledoit_wolf",
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
-        """
-        Stima:
-        - matrice di correlazione rho
-        - matrice di covarianza con shrinkage Sigma_sh
-        - vettore dei rendimenti attesi mu
-
-        La finestra temporale da usare (sub-DataFrame) viene passata già estratta
-        come 'returns_window'.
-        """
+        """Estimate correlation matrix rho, shrinkage covariance Sigma_sh, and mean mu."""
         if returns_window is None or returns_window.empty:
-            raise ValueError("returns_window è vuoto.")
+            raise ValueError("returns_window is empty.")
 
-        # rimuovo righe completamente NaN
         R = returns_window.dropna(how="all").copy()
-        T_len = len(R)
-        if T_len == 0:
-            raise ValueError(
-                "returns_window è vuoto dopo aver rimosso le righe tutte NaN."
-            )
+        if R.empty:
+            raise ValueError("returns_window is empty after dropping all-NaN rows.")
 
-        # filtro colonne con abbastanza osservazioni non-NaN
         valid_counts = R.notna().sum(axis=0)
-        min_non_na = int(np.ceil(min_non_na_ratio * T_len))
+        min_non_na = int(np.ceil(min_non_na_ratio * len(R)))
         valid_cols = valid_counts[valid_counts >= min_non_na].index.tolist()
-
         R = R[valid_cols]
 
         if R.shape[1] < 2:
-            raise ValueError(
-                "Numero di titoli valido < 2, impossibile stimare ρ e Σ."
-            )
+            raise ValueError("Fewer than 2 valid assets to estimate rho and Sigma.")
 
-        # riempio gli eventuali NaN residui con la media di colonna
         R = R.fillna(R.mean(axis=0))
-
-        # vettore dei rendimenti attesi
         mu = R.mean(axis=0)
 
-        # covarianza e correlazione empiriche
+        if shrink_method == "ledoit_wolf":
+            lw = LedoitWolf(assume_centered=False).fit(R.values)
+            Sigma_arr = lw.covariance_
+            rho_arr = RiskEstimator._cov_to_corr(Sigma_arr)
+            Sigma_sh = pd.DataFrame(Sigma_arr, index=R.columns, columns=R.columns)
+            rho = pd.DataFrame(rho_arr, index=R.columns, columns=R.columns)
+            return rho, Sigma_sh, mu
+
+        if not (0.0 <= shrink_lambda <= 1.0):
+            raise ValueError("shrink_lambda must be in [0, 1].")
+
         Sigma = R.cov()
         rho = R.corr()
 
-        if not (0.0 <= shrink_lambda <= 1.0):
-            raise ValueError("shrink_lambda deve essere in [0,1].")
-
-        # matrice target T per lo shrinkage
-        if shrink_target == "diagonal":
+        if shrink_method == "diagonal":
             Tmat = pd.DataFrame(
                 np.diag(np.diag(Sigma.values)),
                 index=Sigma.index,
                 columns=Sigma.columns,
             )
-        elif shrink_target == "identity":
+        elif shrink_method == "identity":
             avg_var = float(np.mean(np.diag(Sigma.values)))
             Tmat = pd.DataFrame(
                 np.eye(Sigma.shape[0]) * avg_var,
@@ -120,108 +91,31 @@ class RiskEstimator:
                 columns=Sigma.columns,
             )
         else:
-            raise ValueError(
-                "shrink_target non supportato. Usa 'diagonal' o 'identity'."
-            )
+            raise ValueError(f"Unsupported shrink_method: {shrink_method}")
 
-        # shrinkage semplice: convex combination tra Sigma e Tmat
         Sigma_sh = (1.0 - shrink_lambda) * Sigma + shrink_lambda * Tmat
-
         return rho, Sigma_sh, mu
-
 
     @staticmethod
     def estimate_from_returns(
         returns_df: pd.DataFrame,
         shrink_lambda: float = 0.1,
         min_non_na_ratio: float = 0.8,
-        winsor_lower: float | None = 0.01,
-        winsor_upper: float | None = 0.99,
-        shrink_target: str = "diagonal",
+        winsor_lower: Optional[float] = 0.01,
+        winsor_upper: Optional[float] = 0.99,
+        shrink_method: Literal["ledoit_wolf", "diagonal", "identity"] = "ledoit_wolf",
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
-        """
-        Stima rho, Sigma_sh, mu usando TUTTA la storia contenuta in returns_df.
-
-        Passi:
-        - valida che returns_df non sia vuoto,
-        - applica eventualmente winsorization,
-        - chiama estimate_corr_cov_mu sul DataFrame risultante.
-        """
+        """Winsorize returns (optional) and estimate rho, Sigma_sh, and mu."""
         if returns_df is None or returns_df.empty:
-            raise ValueError("returns_df è vuoto.")
+            raise ValueError("returns_df is empty.")
 
         R = returns_df.copy()
-
         if winsor_lower is not None and winsor_upper is not None:
-            R = RiskEstimator.winsorize(
-                R,
-                lower=winsor_lower,
-                upper=winsor_upper,
-            )
+            R = RiskEstimator.winsorize(R, lower=winsor_lower, upper=winsor_upper)
 
         return RiskEstimator.estimate_corr_cov_mu(
             R,
             shrink_lambda=shrink_lambda,
             min_non_na_ratio=min_non_na_ratio,
-            shrink_target=shrink_target,
+            shrink_method=shrink_method,
         )
-
-
-if __name__ == "__main__":
-    # Test rapido indipendente con dati fittizi
-
-    print("=== TEST RISK_ESTIMATOR (OOP) ===")
-
-    # Simuliamo 500 giorni di prezzi per 4 titoli
-    dates = pd.date_range(start="2018-01-01", periods=500, freq="B")
-    rng = np.random.default_rng(42)
-    prices_data = np.exp(
-        np.cumsum(
-            rng.normal(loc=0.0005, scale=0.02, size=(len(dates), 4)),
-            axis=0,
-        )
-    ) * 100.0
-
-    prices_df = pd.DataFrame(
-        prices_data,
-        index=dates,
-        columns=["A", "B", "C", "D"],
-    )
-
-    # 1) rendimenti
-    returns_df = RiskEstimator.compute_returns(prices_df)
-    print("Shape returns_df:", returns_df.shape)
-
-    try:
-        # 2) stima completa su tutta la storia
-        rho, Sigma_sh, mu = RiskEstimator.estimate_from_returns(
-            returns_df,
-            shrink_lambda=0.1,
-            min_non_na_ratio=0.8,
-            winsor_lower=0.01,
-            winsor_upper=0.99,
-        )
-
-        print("Shape rho:", rho.shape)
-        print("Shape Sigma_sh:", Sigma_sh.shape)
-        print("Shape mu:", mu.shape)
-
-        if rho.shape[0] != rho.shape[1]:
-            raise AssertionError("rho non è quadrata.")
-        if Sigma_sh.shape != rho.shape:
-            raise AssertionError("Sigma_sh ha shape diversa da rho.")
-        if list(mu.index) != list(rho.columns):
-            raise AssertionError(
-                "L'indice di mu non coincide con le colonne di rho."
-            )
-
-    except AssertionError as e:
-        print("TEST RISK_ESTIMATOR FALLITO:")
-        print(" -", e)
-
-    except Exception as e:
-        print("ERRORE IMPREVISTO DURANTE IL TEST RISK_ESTIMATOR:")
-        print(" -", repr(e))
-
-    else:
-        print("TEST RISK_ESTIMATOR OK.")

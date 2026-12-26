@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from typing import Dict, Sequence, Mapping, Any, List, Tuple
 from collections import Counter
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -10,27 +10,17 @@ from model.stock import Stock
 
 
 class PortfolioSelector:
-    """
-    Classe per eseguire la selezione combinatoria.
-
-    Responsabilità:
-    - definire la politica di selezione:
-        * pre-filtro quantitativo dei candidati (build_selector_universe)
-        * ordinamento dei candidati (sort_candidates)
-    - applicare i vincoli hard (rating_min, max_unrated_share, rho_pair_max, settore)
-    - eseguire la ricorsione combinatoria per trovare il sottoinsieme ottimo.
-    """
+    """Combinatorial & local-search portfolio selector with normalized multi-objective scoring."""
 
     def __init__(
         self,
         rho: pd.DataFrame,
-        rating_scores: Mapping[str, float | None],
-        sectors: Mapping[str, str | None],
+        rating_scores: Mapping[str, Optional[float]],
+        sectors: Mapping[str, Optional[str]],
         has_rating: Mapping[str, bool],
         mu: Mapping[str, float],
         params: Mapping[str, Any],
-    ):
-        # 1. Dati
+    ) -> None:
         self.rho = rho
         self.rating_scores = rating_scores
         self.sectors = sectors
@@ -38,26 +28,19 @@ class PortfolioSelector:
         self.mu = mu
         self.params = params
 
-        # 2. Parametri / Vincoli (pre-calcolati per efficienza)
-        self.K = int(params.get("K", 0))
+        self.K = int(params.get("K", 20))
         self.rating_min = float(params.get("rating_min", 0.0))
         self.max_unrated_share = float(params.get("max_unrated_share", 1.0))
         self.max_share_per_sector = float(params.get("max_share_per_sector", 1.0))
         self.max_count_per_sector_param = params.get("max_count_per_sector", None)
         self.rho_pair_max = params.get("rho_pair_max", None)
 
-        # 3. Pesi dello Score (pre-calcolati per efficienza)
         self.alpha = float(params.get("alpha", 1.0))
-        self.beta = float(params.get("beta", 0.0))
-        self.gamma = float(params.get("gamma", 0.0))
-        self.delta = float(params.get("delta", 0.0))
+        self.beta = float(params.get("beta", 0.5))
+        self.gamma = float(params.get("gamma", 0.5))
+        self.delta = float(params.get("delta", 1.0))
 
-        # 4. Stato dei risultati
-        self.best_subset: List[str] | None = None
-        self.best_score: float = float("-inf")
-
-        # 5. Vincolo K per settore (calcolato una sola volta)
-        self.max_count_per_sector: int | None = None
+        self.max_count_per_sector: Optional[int] = None
         if self.max_count_per_sector_param is not None:
             self.max_count_per_sector = int(self.max_count_per_sector_param)
         elif self.max_share_per_sector < 1.0 and self.K > 0:
@@ -65,29 +48,64 @@ class PortfolioSelector:
                 1, int(np.floor(self.max_share_per_sector * self.K + 1e-9))
             )
 
-    # ---------- PARAMETRI DI DEFAULT ----------
+        self.max_unrated_count: int = (
+            int(np.floor(self.max_unrated_share * self.K + 1e-9))
+            if self.max_unrated_share < 1.0
+            else self.K
+        )
+
+        # Precompute cross-sectionally normalized mu and rating in [0, 1]
+        self.mu_norm: Dict[str, float] = self._normalize_mu(mu)
+        self.rating_norm: Dict[str, float] = self._normalize_ratings(rating_scores, has_rating)
+
+        self.best_subset: Optional[List[str]] = None
+        self.best_score: float = float("-inf")
+
+    @staticmethod
+    def _normalize_mu(mu: Mapping[str, float]) -> Dict[str, float]:
+        vals = [float(v) for v in mu.values() if v is not None and np.isfinite(v)]
+        if len(vals) < 2:
+            return {k: 0.5 for k in mu}
+        mean_v = float(np.mean(vals))
+        std_v = float(np.std(vals))
+        if std_v < 1e-12:
+            return {k: 0.5 for k in mu}
+        out: Dict[str, float] = {}
+        for k, v in mu.items():
+            if v is None or not np.isfinite(v):
+                out[k] = 0.0
+            else:
+                z = float(np.clip((float(v) - mean_v) / std_v, -3.0, 3.0))
+                out[k] = (z + 3.0) / 6.0
+        return out
+
+    @staticmethod
+    def _normalize_ratings(
+        rating_scores: Mapping[str, Optional[float]],
+        has_rating: Mapping[str, bool],
+    ) -> Dict[str, float]:
+        # Scale standard 1..22 credit score onto [0, 1]
+        out: Dict[str, float] = {}
+        for k, v in rating_scores.items():
+            if has_rating.get(k, False) and v is not None and np.isfinite(v):
+                out[k] = float(np.clip((float(v) - 1.0) / 21.0, 0.0, 1.0))
+            else:
+                out[k] = 0.0
+        return out
 
     @staticmethod
     def build_default_params() -> Dict[str, Any]:
-        """
-        Costruisce un dizionario di parametri di default per il selettore.
-        """
-        params = {
+        return {
             "K": 20,
             "rating_min": 13.0,
-            "max_share_per_sector": 0.4,
-            # Tetto massimo di correlazione per coppia (in valore assoluto)
-            # Nessuna coppia con |rho_ij| > 0.8 è ammessa nel portafoglio.
-            "rho_pair_max": 0.8,
-            "max_unrated_share": 0.2,
+            "max_share_per_sector": 0.35,
+            "rho_pair_max": 0.80,
+            "max_unrated_share": 0.20,
             "alpha": 1.0,
             "beta": 0.5,
             "gamma": 0.5,
-            "delta": 0.2,
+            "delta": 1.0,
         }
-        return params
-
-    # ---------- STATIC METHODS: POLITICA DI SELEZIONE / PREFILTRO ----------
 
     @staticmethod
     def build_selector_universe(
@@ -99,370 +117,229 @@ class PortfolioSelector:
         a1: float = 1.0,
         a2: float = 0.5,
         a3: float = 0.3,
-        min_size: int = 40,
-        factor: int = 4,
+        min_size: int = 60,
+        factor: int = 5,
     ) -> List[str]:
-        """
-        Pre-filtro quantitativo sui candidati per la combinatoria.
-
-        Per ogni ticker in base_universe calcola:
-            - mu_i (dai rendimenti attesi)
-            - sigma_i (sqrt(diagonale di Sigma_sh))
-            - rating_score_norm (rating normalizzato in [0,1] sui soli rated)
-
-        Definisce un punteggio semplice:
-            asset_score_i = a1 * mu_i - a2 * sigma_i + a3 * rating_score_norm
-
-        Ordina per asset_score decrescente e taglia a:
-            selector_universe = primi N,
-        dove N = min( max(factor * K, min_size), len(base_universe) ).
-
-        Se mu o Sigma_sh sono None → ritorna base_universe senza modifiche.
-        """
+        """Pre-filter candidates using standardized expected return, volatility, and credit score."""
         if not base_universe:
             return []
-
         if mu is None or Sigma_sh is None:
-            # nessuna informazione → usa l'universo così com'è
             return list(base_universe)
 
-        # normalizzo a tipi noti
-        if isinstance(mu, pd.Series):
-            mu_series = mu
-        else:
-            mu_series = pd.Series(mu, dtype=float)
+        mu_series = mu if isinstance(mu, pd.Series) else pd.Series(mu, dtype=float)
+        mu_vals: List[float] = []
+        sig_vals: List[float] = []
+        raw_rows: List[Tuple[str, float, float, Optional[float]]] = []
 
-        Sigma_df: pd.DataFrame = Sigma_sh
-
-        asset_data: List[tuple[str, float, float, float | None]] = []
-        rating_values: List[float] = []
-
-        # Prima passata: raccogli mu, sigma, rating
         for t in base_universe:
-            # mu_i
-            if t in mu_series.index and pd.notna(mu_series.loc[t]):
-                mu_i = float(mu_series.loc[t])
+            mu_i = float(mu_series.loc[t]) if t in mu_series.index and pd.notna(mu_series.loc[t]) else 0.0
+            if t in Sigma_sh.index and t in Sigma_sh.columns and pd.notna(Sigma_sh.loc[t, t]):
+                var_i = float(Sigma_sh.loc[t, t])
+                sig_i = float(np.sqrt(max(var_i, 0.0)))
             else:
-                mu_i = 0.0
-
-            # sigma_i dalla diagonale della covarianza shrinkata
-            if (
-                t in Sigma_df.index
-                and t in Sigma_df.columns
-                and pd.notna(Sigma_df.loc[t, t])
-            ):
-                var_i = float(Sigma_df.loc[t, t])
-                sigma_i = np.sqrt(var_i) if var_i > 0 else 0.0
-            else:
-                sigma_i = 0.0
-
+                sig_i = 0.0
             stock = stocks.get(t)
             r = stock.rating_score if stock is not None else None
-            if r is not None:
-                rating_values.append(r)
+            mu_vals.append(mu_i)
+            sig_vals.append(sig_i)
+            raw_rows.append((t, mu_i, sig_i, r))
 
-            asset_data.append((t, mu_i, sigma_i, r))
+        mu_mean, mu_std = float(np.mean(mu_vals)), max(float(np.std(mu_vals)), 1e-12)
+        sig_mean, sig_std = float(np.mean(sig_vals)), max(float(np.std(sig_vals)), 1e-12)
 
-        # Normalizzazione rating in [0,1] sui soli titoli con rating
-        if rating_values:
-            r_min = min(rating_values)
-            r_max = max(rating_values)
-            denom_r = (r_max - r_min) if (r_max > r_min) else 1.0
-        else:
-            r_min = 0.0
-            denom_r = 1.0
+        scores: Dict[str, float] = {}
+        for t, mu_i, sig_i, r in raw_rows:
+            mu_z = float(np.clip((mu_i - mu_mean) / mu_std, -3.0, 3.0))
+            sig_z = float(np.clip((sig_i - sig_mean) / sig_std, -3.0, 3.0))
+            r_norm = float(np.clip((r - 1.0) / 21.0, 0.0, 1.0)) if r is not None else 0.0
+            scores[t] = a1 * mu_z - a2 * sig_z + a3 * r_norm
 
-        asset_scores: Dict[str, float] = {}
-        for t, mu_i, sigma_i, r in asset_data:
-            if r is not None:
-                rating_norm = (r - r_min) / denom_r
-            else:
-                rating_norm = 0.0
-
-            score = a1 * mu_i - a2 * sigma_i + a3 * rating_norm
-            asset_scores[t] = float(score)
-
-        # Ordina per asset_score decrescente
-        sorted_tickers = sorted(
-            base_universe,
-            key=lambda x: asset_scores.get(x, float("-inf")),
-            reverse=True,
-        )
-
-        # Dimensione massima per la combinatoria:
-        #   - almeno min_size titoli
-        #   - oppure factor*K se più grande di min_size
-        if K <= 0:
-            max_dim = len(sorted_tickers)
-        else:
-            max_dim = max(factor * K, min_size)
-
-        final_dim = min(max_dim, len(sorted_tickers))
-        selector_universe = sorted_tickers[:final_dim]
-
-        return selector_universe
+        sorted_tickers = sorted(base_universe, key=lambda x: scores.get(x, float("-inf")), reverse=True)
+        max_dim = len(sorted_tickers) if K <= 0 else max(factor * K, min_size)
+        return sorted_tickers[: min(max_dim, len(sorted_tickers))]
 
     @staticmethod
     def sort_candidates(
         tickers: Sequence[str],
-        rating_scores: Mapping[str, float | None],
+        rating_scores: Mapping[str, Optional[float]],
         has_rating: Mapping[str, bool],
         mu: Mapping[str, float],
     ) -> List[str]:
-        """
-        Euristica di ordinamento dei candidati:
-
-        - prima i titoli con rating (has_rating=True),
-        - poi in ordine decrescente di rating_score,
-        - a parità, in ordine decrescente di mu atteso.
-        """
-
         def sort_key(t: str):
             hr = has_rating.get(t, False)
             rs = rating_scores.get(t)
             rs_val = rs if rs is not None else -1e9
             mu_val = mu.get(t, 0.0)
-            # rated prima (0), poi unrated (1); dentro ciascun gruppo ordina per rating/mu
             return (0 if hr else 1, -rs_val, -mu_val)
 
         return sorted(tickers, key=sort_key)
 
-    # ---------- METODI PRIVATI: SCORE E VINCOLI ----------
-
     def _avg_corr(self, subset: Sequence[str], use_abs: bool = True) -> float:
-        """Calcola la correlazione media, usando self.rho."""
         n = len(subset)
         if n < 2:
             return 0.0
-
-        sub_rho = self.rho.loc[subset, subset]
-        mat = sub_rho.values
+        mat = self.rho.loc[subset, subset].values
         iu = np.triu_indices(n, k=1)
         vals = mat[iu]
         vals = vals[~np.isnan(vals)]
-
         if vals.size == 0:
             return 0.0
         if use_abs:
             vals = np.abs(vals)
-
         return float(vals.mean())
 
     def _sector_penalty(self, subset: Sequence[str]) -> float:
-        """Calcola la penalità settoriale, usando self.sectors e self.max_share_per_sector."""
         n = len(subset)
         if n == 0:
             return 0.0
-
-        max_share = self.max_share_per_sector
-        if max_share <= 0.0:
-            max_share = 0.0
-
+        max_share = max(0.0, self.max_share_per_sector)
         counts: Dict[str, int] = {}
         for t in subset:
             sec = self.sectors.get(t)
-            if sec is None:
-                continue
-            counts[sec] = counts.get(sec, 0) + 1
+            if sec is not None:
+                counts[sec] = counts.get(sec, 0) + 1
+        return float(sum(max(0.0, c / n - max_share) for c in counts.values()))
 
-        penalty = 0.0
-        for sec, c in counts.items():
-            share = c / n
-            excess = share - max_share
-            if excess > 0:
-                penalty += excess
-
-        return float(penalty)
-
-    def _getScore(self, subset: Sequence[str]) -> float:
-        """Calcola lo score combinatorio del sottoinsieme."""
-        if len(subset) == 0:
+    def score_subset(self, subset: Sequence[str]) -> float:
+        """Compute normalized multi-objective portfolio selection score."""
+        if not subset:
             return float("-inf")
-
-        # 1) Correlazione media
         mean_corr = self._avg_corr(subset, use_abs=True)
-
-        # 2) Rating medio
-        rated_vals: List[float] = []
-        for t in subset:
-            if self.has_rating.get(t, False):
-                rs = self.rating_scores.get(t)
-                if rs is not None:
-                    rated_vals.append(float(rs))
-        mean_rating = float(np.mean(rated_vals)) if rated_vals else 0.0
-
-        # 3) Penalità settoriale
+        mean_rating = float(np.mean([self.rating_norm.get(t, 0.0) for t in subset]))
         pen_sector = self._sector_penalty(subset)
-
-        # 4) Rendimento medio atteso
-        returns_vals: List[float] = []
-        for t in subset:
-            if t in self.mu and self.mu[t] is not None:
-                returns_vals.append(float(self.mu[t]))
-        mean_return = float(np.mean(returns_vals)) if returns_vals else 0.0
-
-        # Score finale
-        score = (
+        mean_mu_norm = float(np.mean([self.mu_norm.get(t, 0.5) for t in subset]))
+        return float(
             self.alpha * (-mean_corr)
             + self.beta * mean_rating
             - self.gamma * pen_sector
-            + self.delta * mean_return
+            + self.delta * mean_mu_norm
         )
-        return float(score)
 
-    # ---------- RICORSIONE ----------
-
-    def _violates_constraints(self, parziale: Sequence[str], new_t: str) -> bool:
-        """Verifica i vincoli hard usando i parametri pre-calcolati in self."""
-
-        new_subset = list(parziale) + [new_t]
-        n_total = len(new_subset)
-
-        # 1) Rating minimo
-        if self.has_rating.get(new_t, False):
-            rs = self.rating_scores.get(new_t)
+    def _is_eligible(self, ticker: str) -> bool:
+        if self.has_rating.get(ticker, False):
+            rs = self.rating_scores.get(ticker)
             if rs is not None and rs < self.rating_min:
-                return True
+                return False
+        elif self.max_unrated_count == 0:
+            return False
+        return True
 
-        # 2) Limiti per settore (usa self.max_count_per_sector calcolato in __init__)
+    def _can_add(self, partial: Sequence[str], new_t: str) -> bool:
+        if not self._is_eligible(new_t):
+            return False
+
+        if self.max_unrated_share < 1.0:
+            n_unrated = sum(1 for t in partial if not self.has_rating.get(t, False))
+            if not self.has_rating.get(new_t, False):
+                n_unrated += 1
+            if n_unrated > self.max_unrated_count:
+                return False
+
         if self.max_count_per_sector is not None:
-            sec_counts = Counter(
-                self.sectors.get(t)
-                for t in new_subset
-                if self.sectors.get(t) is not None
-            )
             sec_new = self.sectors.get(new_t)
-            if sec_new is not None and sec_counts.get(sec_new, 0) > self.max_count_per_sector:
-                return True
+            if sec_new is not None:
+                count_sec = sum(1 for t in partial if self.sectors.get(t) == sec_new)
+                if count_sec + 1 > self.max_count_per_sector:
+                    return False
 
-        # 3) Quota massima unrated
-        if self.max_unrated_share < 1.0 and n_total > 0:
-            n_unrated = sum(
-                1 for t in new_subset if not self.has_rating.get(t, False)
-            )
-            share_unrated = n_unrated / n_total
-            if share_unrated > self.max_unrated_share:
-                return True
-
-        # 4) Max correlazione per coppia
         if self.rho_pair_max is not None:
             rho_max = float(self.rho_pair_max)
-            for t in parziale:
-                try:
+            for t in partial:
+                if t in self.rho.index and new_t in self.rho.columns:
                     cij = self.rho.loc[t, new_t]
-                except KeyError:
+                    if pd.notna(cij) and abs(float(cij)) > rho_max:
+                        return False
+
+        return True
+
+    def _select_fast(self, candidati: Sequence[str], max_swaps: int = 3) -> Tuple[Optional[List[str]], float]:
+        """Greedy construction followed by 1-swap local search."""
+        eligible = [t for t in candidati if self._is_eligible(t)]
+        if len(eligible) < self.K:
+            return None, float("-inf")
+
+        # 1) Greedy construction
+        selected: List[str] = []
+        pool = list(eligible)
+        for _ in range(self.K):
+            best_t = None
+            best_s = float("-inf")
+            for t in pool:
+                if t in selected or not self._can_add(selected, t):
                     continue
-                if pd.notna(cij) and abs(cij) > rho_max:
-                    return True
+                s = self.score_subset(selected + [t])
+                if s > best_s:
+                    best_s = s
+                    best_t = t
+            if best_t is None:
+                return None, float("-inf")
+            selected.append(best_t)
 
-        return False
+        best_score = self.score_subset(selected)
 
-    def _ricorsione(
-        self,
-        parziale: List[str],
-        start_idx: int,
-        candidati: Sequence[str],
-    ) -> None:
+        # 2) 1-swap local search
+        selected_set = set(selected)
+        for _ in range(max_swaps):
+            improved = False
+            for idx in range(len(selected)):
+                removed = selected[idx]
+                base = [selected[j] for j in range(len(selected)) if j != idx]
+                best_cand = None
+                best_cand_score = best_score + 1e-9
+                for cand in eligible:
+                    if cand in selected_set:
+                        continue
+                    if not self._can_add(base, cand):
+                        continue
+                    s = self.score_subset(base + [cand])
+                    if s > best_cand_score:
+                        best_cand_score = s
+                        best_cand = cand
+                if best_cand is not None:
+                    selected_set.remove(removed)
+                    selected_set.add(best_cand)
+                    selected[idx] = best_cand
+                    best_score = best_cand_score
+                    improved = True
+            if not improved:
+                break
 
-        # Base case: portafoglio completo
-        if len(parziale) == self.K:
-            s = self._getScore(parziale)
+        return selected, float(best_score)
+
+    def _ricorsione(self, partial: List[str], start_idx: int, candidati: Sequence[str]) -> None:
+        if len(partial) == self.K:
+            s = self.score_subset(partial)
             if s > self.best_score:
                 self.best_score = s
-                self.best_subset = list(parziale)
+                self.best_subset = list(partial)
             return
 
-        remaining = len(candidati) - start_idx
-        if len(parziale) + remaining < self.K:
+        if len(partial) + (len(candidati) - start_idx) < self.K:
             return
 
-        # Loop ricorsivo
         for i in range(start_idx, len(candidati)):
             t = candidati[i]
-
-            # Controllo vincoli hard
-            if self._violates_constraints(parziale, t):
+            if not self._can_add(partial, t):
                 continue
+            partial.append(t)
+            self._ricorsione(partial, i + 1, candidati)
+            partial.pop()
 
-            parziale.append(t)
-            self._ricorsione(parziale, i + 1, candidati)
-            parziale.pop()  # Backtrack
-
-    # ---------- METODO PUBBLICO ----------
-
-    def select(self, candidati: Sequence[str]) -> Tuple[List[str] | None, float]:
-        """
-        Funzione di ingresso per il selettore combinatorio.
-        Avvia la ricerca e restituisce i risultati.
-        """
-        # Resetta lo stato per una nuova run
+    def select(
+        self,
+        candidati: Sequence[str],
+        method: Literal["fast", "exact"] = "fast",
+    ) -> Tuple[Optional[List[str]], float]:
+        """Select K assets satisfying all hard constraints."""
         self.best_subset = None
         self.best_score = float("-inf")
 
-        # Avvia la ricorsione
-        self._ricorsione([], 0, candidati)
+        if method == "exact" and self.K <= 6:
+            eligible = [t for t in candidati if self._is_eligible(t)]
+            self._ricorsione([], 0, eligible)
+            return self.best_subset, self.best_score
 
-        return self.best_subset, self.best_score
-
-
-if __name__ == "__main__":
-    import traceback
-
-    print("=== TEST SELECTOR (OOP) ===")
-
-    try:
-        tickers = ["A", "B", "C", "D", "E"]
-        data = {
-            "A": [1.0, 0.6, 0.1, -0.2, 0.3],
-            "B": [0.6, 1.0, 0.5, 0.0, 0.2],
-            "C": [0.1, 0.5, 1.0, 0.3, 0.4],
-            "D": [-0.2, 0.0, 0.3, 1.0, 0.1],
-            "E": [0.3, 0.2, 0.4, 0.1, 1.0],
-        }
-        rho_test = pd.DataFrame(data, index=tickers, columns=tickers)
-        rating_scores = {"A": 18.0, "B": 16.0, "C": 13.0, "D": None, "E": 10.0}
-        has_rating = {t: (rating_scores[t] is not None) for t in tickers}
-        sectors = {
-            "A": "Tech",
-            "B": "Tech",
-            "C": "Health",
-            "D": "Energy",
-            "E": "Finance",
-        }
-        mu = {"A": 0.08, "B": 0.07, "C": 0.06, "D": 0.12, "E": 0.09}
-
-        params = PortfolioSelector.build_default_params()
-        params["K"] = 3
-        params["max_unrated_share"] = 0.34
-        params["rating_min"] = 13.0
-        params["max_share_per_sector"] = 0.67
-
-        selector = PortfolioSelector(
-            rho=rho_test,
-            rating_scores=rating_scores,
-            sectors=sectors,
-            has_rating=has_rating,
-            mu=mu,
-            params=params,
-        )
-
-        # mini test sort_candidates
-        cand_pref = PortfolioSelector.sort_candidates(
-            tickers=tickers,
-            rating_scores=rating_scores,
-            has_rating=has_rating,
-            mu=mu,
-        )
-        print("Candidati ordinati:", cand_pref)
-
-        # selezione
-        best_subset, best_score = selector.select(candidati=cand_pref)
-
-        print("Best subset:", best_subset)
-        print("Best score:", best_score)
-
-    except Exception:
-        print("TEST SELECTOR FALLITO:")
-        traceback.print_exc()
-    else:
-        print("TEST SELECTOR OK.")
+        subset, score = self._select_fast(candidati)
+        self.best_subset = subset
+        self.best_score = score
+        return subset, score

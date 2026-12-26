@@ -1,0 +1,4 @@
+Task,Model,Metric_1_Name,Metric_1_Val,Metric_2_Name,Metric_2_Val,Extra_F1
+Regression (1-22 Score),Ridge Regression,MAE (notches),2.9818831581025673,R2,-6.884295651380808,
+Regression (1-22 Score),RandomForestRegressor,MAE (notches),2.3093953717393587,R2,0.3819280673516048,
+Classification (IG vs HY),RandomForestClassifier,ROC-AUC,0.8165186606485487,Accuracy / F1,0.7765248590466427,0.834754595414061
